@@ -1,36 +1,57 @@
 name: Build and Release MOD2 Firmware
 
 on:
+  # A push to main builds everything and deploys the firmware to modulove.github.io.
   push:
     branches: [ main, master ]
+  # Pull requests and manual runs build everything and check the deploy credential, without
+  # deploying anything.
   pull_request:
     branches: [ main, master ]
+  workflow_dispatch:
+  # Publishing a release builds the firmware and attaches it to the release.
   release:
     types: [created]
+
+# Read-only by default; only the release job writes (it attaches the files to the release).
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its run still in progress. Runs on main and release runs
+# are never cancelled (a newer push to main waits until the running deploy is done).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RP2040_INDEX: https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     strategy:
+      fail-fast: false
       matrix:
         firmware: [mod303, spiral, flux, kick, clap, claves, fm_drum, hihat, vco, square_vco, radio, braids, metal, laser, snare, retro_game_kick]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
+      # Fixed versions of the CLI, the platform and the libraries, so a new release of one cannot
+      # change a firmware unnoticed. To update one, change its version here and check the build.
       - name: Setup Arduino CLI
-        uses: arduino/setup-arduino-cli@v1
+        uses: arduino/setup-arduino-cli@v2.1.0
+        with:
+          version: 1.6.0
 
       - name: Install RP2350 platform
         run: |
-          arduino-cli config init --overwrite
-          arduino-cli config set library.enable_unsafe_install true
-
           # Retry logic for index updates (Arduino servers sometimes return 500)
           for i in {1..3}; do
             echo "Attempt $i: Updating core index..."
-            if arduino-cli core update-index --additional-urls https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json; then
+            if arduino-cli core update-index --additional-urls "$RP2040_INDEX"; then
               echo "✅ Core index updated successfully"
               break
             else
@@ -40,102 +61,75 @@ jobs:
           done
 
           # Install RP2040/RP2350 board support
-          arduino-cli core install rp2040:rp2040 --additional-urls https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json
+          arduino-cli core install rp2040:rp2040@5.7.0 --additional-urls "$RP2040_INDEX"
 
-      - name: Install BRAIDS, (RINGS, CLOUDS, ELEMENTS) and STMLIB libraries for braids firmware
-        if: matrix.firmware == 'braids'
+      - name: Install the arduinoMI libraries (braids, tides)
+        if: matrix.firmware == 'braids' || matrix.firmware == 'tides'
+        env:
+          # The arduinoMI commit the firmware is built with
+          ARDUINOMI_COMMIT: 24fbb28c3c0d9b6cc2cf0a3f94c99a79d7f64b94
+          FIRMWARE: ${{ matrix.firmware }}
         run: |
-          # Clone the arduinoMI repository to get BRAIDS and STMLIB libraries
-          #git clone https://github.com/poetaster/arduinoMI.git /tmp/arduinoMI
+          # The MI library of this firmware (BRAIDS or TIDES) and STMLIB, from modulove/arduinoMI
           git clone https://github.com/modulove/arduinoMI.git /tmp/arduinoMI
+          git -C /tmp/arduinoMI checkout --detach "$ARDUINOMI_COMMIT"
 
-          # Get Arduino libraries directory
-          ARDUINO_LIB_DIR=$(arduino-cli config dump | grep "user:" | cut -d: -f2 | xargs)/libraries
+          ARDUINO_LIB_DIR="$(arduino-cli config get directories.user)/libraries"
           mkdir -p "$ARDUINO_LIB_DIR"
-
-          # Copy BRAIDS and STMLIB to Arduino libraries directory
-          cp -r /tmp/arduinoMI/BRAIDS "$ARDUINO_LIB_DIR/"
-          cp -r /tmp/arduinoMI/STMLIB "$ARDUINO_LIB_DIR/"
-          #cp -r /tmp/arduinoMI/CLOUDS "$ARDUINO_LIB_DIR/"
-          #cp -r /tmp/arduinoMI/RINGS "$ARDUINO_LIB_DIR/"
-          #cp -r /tmp/arduinoMI/ELEMENTS "$ARDUINO_LIB_DIR/"
+          MI_LIB=$(echo "$FIRMWARE" | tr '[:lower:]' '[:upper:]')
+          # Installed flat (the contents of src/ in the library folder): arduino-cli then compiles
+          # only the top folder, which holds no sources. BRAIDS.h, TIDES.h and STMLIB.h #include
+          # the .cc files they need, so the sketch compiles those once, as it always did. With the
+          # src/ folder, arduino-cli 0.35 and later compile every .cc on its own as well, and
+          # STMLIB's STM32-only bootloader_utils.cc does not build for the RP2350.
+          for lib in "$MI_LIB" STMLIB; do
+            mkdir -p "$ARDUINO_LIB_DIR/$lib"
+            cp "/tmp/arduinoMI/$lib/library.properties" "$ARDUINO_LIB_DIR/$lib/"
+            cp -r "/tmp/arduinoMI/$lib/src/." "$ARDUINO_LIB_DIR/$lib/"
+          done
 
           # Install required Arduino libraries with retry logic
-          for lib in "Bounce2" "RPI_PICO_TimerInterrupt"; do
-            for i in {1..3}; do
-              echo "Attempt $i: Installing $lib..."
-              if arduino-cli lib install "$lib"; then
-                echo "✅ $lib installed successfully"
-                break
-              else
-                echo "⚠️ Attempt $i failed, retrying in 5 seconds..."
-                sleep 5
-              fi
-            done
+          for i in {1..3}; do
+            echo "Attempt $i: Installing Bounce2 and RPI_PICO_TimerInterrupt..."
+            if arduino-cli lib install --no-deps "Bounce2@2.71.0" "RPI_PICO_TimerInterrupt@1.3.1"; then
+              echo "✅ Libraries installed successfully"
+              break
+            else
+              echo "⚠️ Attempt $i failed, retrying in 5 seconds..."
+              sleep 5
+            fi
           done
           # PWMAudio is included in the rp2040:rp2040 core, no separate installation needed
 
-          echo "Installed BRAIDS, STMLIB, Bounce2, and RPI_PICO_TimerInterrupt libraries"
           ls -la "$ARDUINO_LIB_DIR"
 
-      - name: Install TIDES and STMLIB libraries for tides firmware
-        if: matrix.firmware == 'tides'
+      - name: Show toolchain
         run: |
-          # Clone the arduinoMI repository to get TIDES and STMLIB libraries
-          git clone https://github.com/modulove/arduinoMI.git /tmp/arduinoMI
-
-          # Get Arduino libraries directory
-          ARDUINO_LIB_DIR=$(arduino-cli config dump | grep "user:" | cut -d: -f2 | xargs)/libraries
-          mkdir -p "$ARDUINO_LIB_DIR"
-
-          # Copy TIDES and STMLIB to Arduino libraries directory
-          cp -r /tmp/arduinoMI/TIDES "$ARDUINO_LIB_DIR/"
-          cp -r /tmp/arduinoMI/STMLIB "$ARDUINO_LIB_DIR/"
-
-          # Install required Arduino libraries with retry logic
-          for lib in "Bounce2" "RPI_PICO_TimerInterrupt"; do
-            for i in {1..3}; do
-              echo "Attempt $i: Installing $lib..."
-              if arduino-cli lib install "$lib"; then
-                echo "✅ $lib installed successfully"
-                break
-              else
-                echo "⚠️ Attempt $i failed, retrying in 5 seconds..."
-                sleep 5
-              fi
-            done
-          done
-          # PWMAudio is included in the rp2040:rp2040 core, no separate installation needed
-
-          echo "Installed TIDES, STMLIB, Bounce2, and RPI_PICO_TimerInterrupt libraries"
-          ls -la "$ARDUINO_LIB_DIR"
+          arduino-cli version
+          arduino-cli core list
+          arduino-cli lib list
 
       - name: Compile firmware for ${{ matrix.firmware }}
+        env:
+          FIRMWARE: ${{ matrix.firmware }}
         run: |
-          SKETCH_DIR="Firmware/${{ matrix.firmware }}"
-          SKETCH_FILE="${SKETCH_DIR}/${{ matrix.firmware }}.ino"
+          SKETCH_DIR="Firmware/$FIRMWARE"
+          SKETCH_FILE="$SKETCH_DIR/$FIRMWARE.ino"
 
           # Verify sketch file exists
-          if [ ! -f "${SKETCH_FILE}" ]; then
-            echo "Error: Sketch file not found: ${SKETCH_FILE}"
-            ls -la "${SKETCH_DIR}"
+          if [ ! -f "$SKETCH_FILE" ]; then
+            echo "Error: Sketch file not found: $SKETCH_FILE"
+            ls -la "$SKETCH_DIR"
             exit 1
           fi
 
           # Compile for RP2350 (Seeeduino XIAO RP2350)
-          # Board: Seeeduino XIAO RP2350
-          # Compile the specific .ino file
-          arduino-cli compile -v -b rp2040:rp2040:seeed_xiao_rp2350 "${SKETCH_FILE}" -e --output-dir=./build
-
-          # Create release directory
-          mkdir -p ./release
+          arduino-cli compile -v -b rp2040:rp2040:seeed_xiao_rp2350 "$SKETCH_FILE" -e --output-dir=./build
 
           # Copy UF2 file with descriptive name
-          # The build output will be a .uf2 file for RP2350
-          if [ -f "./build/${{ matrix.firmware }}.ino.uf2" ]; then
-            cp "./build/${{ matrix.firmware }}.ino.uf2" "./release/${{ matrix.firmware }}.uf2"
-          elif [ -f "./build/${{ matrix.firmware }}.ino.uf2" ]; then
-            cp "./build/${{ matrix.firmware }}.ino.uf2" "./release/${{ matrix.firmware }}.uf2"
+          mkdir -p ./release
+          if [ -f "./build/$FIRMWARE.ino.uf2" ]; then
+            cp "./build/$FIRMWARE.ino.uf2" "./release/$FIRMWARE.uf2"
           else
             echo "UF2 file not found, listing build directory:"
             ls -la ./build/
@@ -143,29 +137,62 @@ jobs:
           fi
 
       - name: Upload firmware artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.firmware }}-firmware
           path: ./release/*.uf2
           retention-days: 90
+          if-no-files-found: error
+
+  # Attaches all .uf2 files to the release, once every build has succeeded.
+  release:
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: releases/
+
+      - name: Display structure of downloaded files
+        run: ls -R
 
       - name: Upload firmware to release
-        if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3.0.5
         with:
-          files: ./release/*.uf2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          files: releases/**/*.uf2
 
-  # Collect all firmware files into a single artifact
+  # Collect all firmware files and push them to modulove.github.io/releases/ (the web flasher on
+  # dl.modulove.io serves them from there). Only a push to main deploys; pull requests and manual
+  # runs check the files and the credential without pushing anything. The credential:
+  # - the deploy GitHub App, once it is set up (repository variable DEPLOY_APP_CLIENT_ID and
+  #   secret DEPLOY_APP_PRIVATE_KEY): a fresh one-hour token for every run, nothing expires;
+  # - otherwise the personal access token GH_PAT, which expires: every run shows its expiry date
+  #   and warns 45 days ahead.
   collect-firmware:
     runs-on: ubuntu-latest
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'release'
+    timeout-minutes: 10
 
     steps:
+      - name: Get a token from the deploy GitHub App
+        id: app
+        if: vars.DEPLOY_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.DEPLOY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPLOY_APP_PRIVATE_KEY }}
+          owner: modulove
+          repositories: modulove.github.io
+          permission-contents: write
+
       - name: Download all firmware artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ./all-firmware
 
@@ -179,18 +206,44 @@ jobs:
           done
           ls -lh ./firmware-release/
 
+      - name: Check the deploy credential
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GH_PAT }}
+          VIA_APP: ${{ steps.app.outputs.token != '' }}
+          DEPLOYS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          # A run that deploys fails on a bad credential; other runs only warn.
+          fix="Renew GH_PAT (or set up the deploy app), then re-run the latest workflow run on main so the firmware reaches the site."
+          fail() {
+            if [ "$DEPLOYS" = true ]; then echo "::error::$1 $fix"; exit 1; fi
+            echo "::warning::$1 $fix"; exit 0
+          }
+          [ -n "$GH_TOKEN" ] || fail "No deploy credential (secret GH_PAT): the firmware cannot reach modulove.github.io."
+          code=$(curl -sS -o "$RUNNER_TEMP/repo.json" -D "$RUNNER_TEMP/headers.txt" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/modulove/modulove.github.io)
+          [ "$code" = 200 ] || fail "The deploy credential cannot reach modulove.github.io (HTTP $code)."
+          if [ "$VIA_APP" = true ]; then
+            echo "Credential: deploy GitHub App (one-hour token, nothing expires)"
+            exit 0
+          fi
+          [ "$(jq -r '.permissions.push // false' "$RUNNER_TEMP/repo.json")" = true ] || fail "GH_PAT cannot push to modulove.github.io."
+          exp=$({ grep -i '^github-authentication-token-expiration:' "$RUNNER_TEMP/headers.txt" || true; } | cut -d' ' -f2- | tr -d '\r')
+          if [ -z "$exp" ]; then
+            echo "Credential: GH_PAT, no expiry date"
+          else
+            days=$(( ($(date -d "$exp" +%s) - $(date +%s)) / 86400 ))
+            echo "Credential: GH_PAT, expires $exp (in $days days)"
+            [ "$days" -ge 45 ] || echo "::warning::GH_PAT expires $exp. After that, the firmware no longer reaches modulove.github.io. $fix"
+          fi
+
       - name: Deploy firmware to GitHub Pages (modulove.github.io)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
-          # Use GH_PAT if available, otherwise use GITHUB_TOKEN
-          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GH_PAT }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
         run: |
-          # Check if we have a token
-          if [ -z "$GH_TOKEN" ]; then
-            echo "⚠️ No GitHub token available for deployment"
-            exit 0
-          fi
-
           echo "Deploying firmware files to modulove.github.io..."
 
           # Configure git
@@ -198,21 +251,10 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
 
           # Clone the GitHub Pages repository
-          echo "Cloning modulove.github.io repository..."
-          if ! git clone https://x-access-token:${GH_TOKEN}@github.com/modulove/modulove.github.io.git pages-repo 2>&1; then
-            echo "⚠️ Failed to clone repository. This might be a permissions issue."
-            echo "To enable deployment, create a Personal Access Token (PAT) with 'repo' scope:"
-            echo "1. Go to https://github.com/settings/tokens"
-            echo "2. Create a new token (classic) with 'repo' scope"
-            echo "3. Add it as a secret named 'GH_PAT' in this repository's settings"
-            exit 0
-          fi
-
-          # Create releases directory if it doesn't exist
-          mkdir -p pages-repo/releases
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/modulove/modulove.github.io.git" pages-repo
 
           # Copy firmware files
-          echo "Copying firmware files..."
+          mkdir -p pages-repo/releases
           cp -v ./firmware-release/*.uf2 pages-repo/releases/
 
           # Commit and push changes
@@ -220,28 +262,23 @@ jobs:
           git add releases/*.uf2
 
           # Only commit if there are changes
-          if git diff-index --quiet HEAD --; then
+          if git diff --staged --quiet; then
             echo "No changes to deploy - firmware files are already up to date"
-          else
-            echo "Committing and pushing changes..."
-            git commit -m "Update MOD2 firmware files" -m "Deployed from: ${{ github.repository }}" -m "Commit: ${{ github.sha }}" -m "Workflow: ${{ github.run_id }}"
+            exit 0
+          fi
+          git commit -m "Update MOD2 firmware files" -m "Deployed from: $SOURCE_REPO" -m "Commit: $SOURCE_SHA" -m "Workflow: $RUN_ID"
 
-            if git push origin main 2>&1 || git push origin master 2>&1; then
-              echo "✅ Firmware files deployed successfully to modulove.github.io/releases/"
-              echo "Files available at:"
-              echo "  - https://modulove.github.io/releases/MOD2_braids.uf2"
-              echo "  - https://modulove.github.io/releases/MOD2_tides.uf2"
-              echo "  - https://modulove.github.io/releases/MOD2_flux.uf2"
-              echo "  - https://modulove.github.io/releases/MOD2_clap.uf2"
-              echo "  - https://modulove.github.io/releases/MOD2_claves.uf2"
-              echo "  - https://modulove.github.io/releases/MOD2_fm_drum.uf2"
-              echo "  - https://modulove.github.io/releases/MOD2_hihat.uf2"
-              echo "  - https://modulove.github.io/releases/MOD2_kick.uf2"
-              echo "  - https://modulove.github.io/releases/MOD2_vco.uf2"
-              echo "  - https://modulove.github.io/releases/MOD2_radio.uf2"
-              echo "  - https://modulove.github.io/releases/MOD2_mod303.uf2"
-            else
-              echo "⚠️ Failed to push changes. Check repository permissions."
+          # The site repository may have moved on while this ran (a merge, or the site's own
+          # deploy committing firmware): then rebase onto it and push again.
+          n=0
+          until git push origin HEAD:main; do
+            n=$((n + 1))
+            if [ "$n" -ge 3 ]; then
+              echo "::error::Could not push the firmware to modulove.github.io."
               exit 1
             fi
-          fi
+            echo "Push rejected, rebasing onto the current modulove.github.io main ($n/3)..."
+            git pull --rebase origin main
+          done
+          echo "✅ Firmware files deployed successfully to modulove.github.io/releases/:"
+          git show --stat --format= HEAD

@@ -5,29 +5,32 @@ This guide explains how to configure automatic deployment of firmware files to `
 ## How It Works
 
 The GitHub Actions workflow automatically:
-1. Builds all 7 firmware files on every push to `main`
+1. Builds all firmware files on every push to `main`
 2. Renames them to match the `MOD2_*.uf2` naming convention
 3. Pushes them to the `modulove.github.io` repository (available at `https://modulove.github.io/releases/`)
+
+Pull requests and manual runs build everything and check the credential, but push nothing.
+Every run shows which credential it uses and when it expires, and warns 45 days ahead.
 
 ## Prerequisites
 
 You need:
 - Write access to the `modulove/modulove.github.io` repository
-- A GitHub Personal Access Token (PAT) with `repo` scope (if default token doesn't work)
+- A credential that can push to `modulove.github.io`: the deploy GitHub App or a Personal Access Token (PAT)
 
 ## Configuration Steps
 
-### Option 1: Try Without Additional Configuration (Default)
+The default `GITHUB_TOKEN` of this repository cannot push to another repository, so the
+deployment needs a credential of its own.
 
-The workflow will first try to use the default `GITHUB_TOKEN`. This should work if:
-- The workflow is running in the `modulove` organization
-- The repository has appropriate permissions
+### Option 1: Deploy GitHub App (nothing expires)
 
-**Try running the workflow first** - it might just work!
+Once the modulove deploy GitHub App is set up, add its client ID as the repository variable
+`DEPLOY_APP_CLIENT_ID` and its private key as the secret `DEPLOY_APP_PRIVATE_KEY`. The workflow
+then gets a fresh one-hour token for every run and uses it instead of `GH_PAT`. The app needs
+*Contents: write* on `modulove.github.io`.
 
 ### Option 2: Create a Personal Access Token (PAT)
-
-If the default token doesn't work, create a PAT:
 
 #### 1. Create Personal Access Token
 
@@ -103,17 +106,17 @@ If deployment was working before and suddenly broke, possible causes:
 
 1. **Token expired** - PATs can expire (check expiration date)
 2. **Repository permissions changed** - Check if workflow still has write access
-3. **Default GITHUB_TOKEN permissions** - GitHub changed default permissions policy
-4. **Workflow file changes** - Recent commits might have broken the deployment step
-5. **Branch protection** - Branch protection rules on `modulove.github.io` might block pushes
+3. **Workflow file changes** - Recent commits might have broken the deployment step
+4. **Branch protection** - Branch protection rules on `modulove.github.io` might block pushes
 
 ## Troubleshooting
 
-### Deployment is skipped
+### No deploy credential / token expires
 
-If you see "⚠️ No GitHub token available for deployment":
-- The `GITHUB_TOKEN` is not accessible
-- This shouldn't happen - contact GitHub support
+"No deploy credential" means neither `GH_PAT` nor the deploy app is set up; "GH_PAT expires ..."
+means the token runs out within 45 days. A run on `main` fails on a missing or expired credential
+(pull requests and manual runs only warn). Renew the token (Option 2) or set up the app
+(Option 1), then re-run the latest workflow run on `main`.
 
 ### Permission denied / Clone failed
 
@@ -149,16 +152,9 @@ If you see "⚠️ No GitHub token available for deployment":
 
 ### Change Deployment Branch
 
-By default, files are pushed to the `main` or `master` branch of `modulove.github.io`. To change this, edit the workflow file and modify:
-
-```yaml
-git push origin main || git push origin master
-```
-
-Replace with your desired branch, e.g.:
-```yaml
-git push origin gh-pages
-```
+Files are pushed to the `main` branch of `modulove.github.io`. If that branch moved on while the
+workflow ran, the workflow rebases onto it and pushes again (up to three tries). To push to
+another branch, change `main` in the push loop at the end of the deploy step.
 
 ### Change Deployment Directory
 
