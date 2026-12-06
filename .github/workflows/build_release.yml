@@ -77,13 +77,16 @@ jobs:
           ARDUINO_LIB_DIR="$(arduino-cli config get directories.user)/libraries"
           mkdir -p "$ARDUINO_LIB_DIR"
           MI_LIB=$(echo "$FIRMWARE" | tr '[:lower:]' '[:upper:]')
-          cp -r "/tmp/arduinoMI/$MI_LIB" "$ARDUINO_LIB_DIR/"
-          cp -r /tmp/arduinoMI/STMLIB "$ARDUINO_LIB_DIR/"
-          # The firmware has always been built without the libraries' .cc files: arduino-cli
-          # before 0.35 compiled only .c/.cpp/.S. Newer versions compile .cc too, and STMLIB's
-          # bootloader_utils.cc is STM32-only code that does not build for the RP2350. Leaving
-          # the .cc files out keeps the firmware exactly as it was built so far.
-          find "$ARDUINO_LIB_DIR/$MI_LIB" "$ARDUINO_LIB_DIR/STMLIB" -name '*.cc' -print -delete
+          # Installed flat (the contents of src/ in the library folder): arduino-cli then compiles
+          # only the top folder, which holds no sources. BRAIDS.h, TIDES.h and STMLIB.h #include
+          # the .cc files they need, so the sketch compiles those once, as it always did. With the
+          # src/ folder, arduino-cli 0.35 and later compile every .cc on its own as well, and
+          # STMLIB's STM32-only bootloader_utils.cc does not build for the RP2350.
+          for lib in "$MI_LIB" STMLIB; do
+            mkdir -p "$ARDUINO_LIB_DIR/$lib"
+            cp "/tmp/arduinoMI/$lib/library.properties" "$ARDUINO_LIB_DIR/$lib/"
+            cp -r "/tmp/arduinoMI/$lib/src/." "$ARDUINO_LIB_DIR/$lib/"
+          done
 
           # Install required Arduino libraries with retry logic
           for i in {1..3}; do
